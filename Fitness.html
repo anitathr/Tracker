@@ -1,0 +1,1148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Health Tracker</title>
+<meta name="theme-color" content="#0f172a" />
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: #f8fafc; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; }
+  button { font-family: inherit; }
+  textarea, input { font-family: inherit; }
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 99px; }
+  #root { min-height: 100vh; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ═════════════════════════════════════════════════════════════
+// STORAGE LAYER (localStorage, autosave, import/export)
+// ═════════════════════════════════════════════════════════════
+const STORAGE_KEY = "healthTrackerData_v1";
+
+const DEFAULT_DATA = {
+  todayChoice: { date: null, activities: [] }, // which workouts picked for "today"
+  strength: { history: [] },
+  treadmill: { history: [] },
+  swim: { history: [] },
+  meal: { history: [] },
+  draft: {
+    strength: { done: {}, sets: {}, round: 1, notes: "" },
+    treadmill: { elapsed: 0, ciIdx: 0, ciElapsed: 0, notes: "", feel: null },
+    swim: { done: {}, laps: {}, skipped: {}, notes: "", feel: null },
+    meal: { mealDone: {}, mealActuals: {}, water: 0, nausea: null, hunger: null, notes: "" },
+  },
+};
+
+function loadData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return JSON.parse(JSON.stringify(DEFAULT_DATA));
+    const parsed = JSON.parse(raw);
+    // shallow-merge with defaults so new fields introduced later don't break old saves
+    return {
+      ...JSON.parse(JSON.stringify(DEFAULT_DATA)),
+      ...parsed,
+      draft: { ...JSON.parse(JSON.stringify(DEFAULT_DATA.draft)), ...(parsed.draft || {}) },
+    };
+  } catch (e) {
+    console.error("Failed to load saved data, starting fresh.", e);
+    return JSON.parse(JSON.stringify(DEFAULT_DATA));
+  }
+}
+
+function saveData(data) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    return true;
+  } catch (e) {
+    console.error("Failed to save data", e);
+    return false;
+  }
+}
+
+// Global store hook — single source of truth, autosaves on every change (debounced)
+function useStore() {
+  const [data, setData] = useState(loadData);
+  const saveTimer = useRef(null);
+  const [saveStatus, setSaveStatus] = useState("saved"); // "saved" | "saving" | "error"
+
+  useEffect(() => {
+    setSaveStatus("saving");
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      const ok = saveData(data);
+      setSaveStatus(ok ? "saved" : "error");
+    }, 300);
+    return () => clearTimeout(saveTimer.current);
+  }, [data]);
+
+  const update = useCallback((updater) => {
+    setData(prev => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      return next;
+    });
+  }, []);
+
+  return [data, update, saveStatus];
+}
+
+// ═════════════════════════════════════════════════════════════
+// UTILS
+// ═════════════════════════════════════════════════════════════
+const todayStr = () => new Date().toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
+const dateKey = () => new Date().toISOString().slice(0, 10); // YYYY-MM-DD, stable sort key
+const dateDisplay = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso + "T00:00:00");
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+};
+function fmt(secs) {
+  const m = Math.floor(secs / 60).toString().padStart(2, "0");
+  const s = (secs % 60).toString().padStart(2, "0");
+  return `${m}:${s}`;
+}
+function downloadFile(filename, content, mime = "application/json") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// ═════════════════════════════════════════════════════════════
+// STATIC PROGRAM DATA
+// ═════════════════════════════════════════════════════════════
+const EXERCISES = [
+  { id: 1, name: "Sit-to-Stand (Chair Squat)", reps: "12–15", muscles: ["Quadriceps", "Glutes", "Hamstrings"], muscleMap: { quads: true, glutes: true, hamstrings: true }, notes: "Use chair for safety, go as low as comfortable", animFrames: ["🧍", "🧎", "🧍"], animLabel: "Stand → Sit → Stand" },
+  { id: 2, name: "Glute Bridge", reps: "12–15", muscles: ["Glutes", "Hamstrings", "Core"], muscleMap: { glutes: true, hamstrings: true, core: true }, notes: "Lie on back, push hips up, squeeze glutes at top", animFrames: ["🛌", "🦵", "🛌"], animLabel: "Lie → Hips Up → Hold" },
+  { id: 3, name: "Step-Ups", reps: "10 each leg", muscles: ["Quadriceps", "Glutes", "Calves"], muscleMap: { quads: true, glutes: true, calves: true }, notes: "Hold wall/rail for balance", animFrames: ["🚶", "⬆️", "🚶"], animLabel: "Stand → Step Up → Return" },
+  { id: 4, name: "Shoulder Press (1–2kg)", reps: "12–15", muscles: ["Deltoids", "Triceps", "Traps"], muscleMap: { shoulders: true, triceps: true, traps: true }, notes: "Keep wrists neutral/straight, don't arch back", animFrames: ["💪", "⬆️💪", "💪"], animLabel: "Arms Down → Press Up → Lower" },
+  { id: 5, name: "Bicep Curls – Hammer Grip (1–2kg)", reps: "12–15", muscles: ["Biceps", "Forearms"], muscleMap: { biceps: true, forearms: true }, notes: "Palms facing each other — easier on wrist", animFrames: ["🤲", "💪", "🤲"], animLabel: "Arms Down → Curl Up → Lower" },
+  { id: 6, name: "Lateral Raises (1kg)", reps: "12–15", muscles: ["Lateral Deltoid"], muscleMap: { shoulders: true }, notes: "Small range of motion, slow and controlled", animFrames: ["🧍", "🦅", "🧍"], animLabel: "Arms at Side → Raise → Lower" },
+  { id: 7, name: "Standing Calf Raises", reps: "12–15", muscles: ["Gastrocnemius", "Soleus"], muscleMap: { calves: true }, notes: "Hold onto something for balance", animFrames: ["🦶", "⬆️🦶", "🦶"], animLabel: "Flat → Rise on Toes → Lower" },
+  { id: 8, name: "Bird Dog", reps: "10 each side", muscles: ["Core", "Lower Back", "Glutes"], muscleMap: { core: true, glutes: true, back: true }, notes: "On hands/forearms if wrist sensitive", animFrames: ["🐕", "🐕↗️", "🐕"], animLabel: "All Fours → Extend → Hold" },
+  { id: 9, name: "Dead Bug", reps: "10 each side", muscles: ["Core", "Transverse Abdominis"], muscleMap: { core: true }, notes: "Lying on back, lower arm/leg opposite sides slowly", animFrames: ["🐛", "↕️🐛", "🐛"], animLabel: "Back → Lower Limb → Return" },
+  { id: 10, name: "Wall Plank (Forearms on Wall)", reps: "20–30 sec hold", muscles: ["Core", "Shoulders", "Chest"], muscleMap: { core: true, shoulders: true, chest: true }, notes: "Body angled — much gentler on wrist than floor plank", animFrames: ["🧍", "🧱💪", "🧍"], animLabel: "Stand → Lean Into Wall → Hold" },
+];
+const MUSCLE_COLORS = { quads: "#e05c5c", glutes: "#e07c3a", hamstrings: "#d4a017", core: "#3a9de0", calves: "#7a5ce0", shoulders: "#2ecc71", triceps: "#16a085", biceps: "#8e44ad", forearms: "#c0392b", traps: "#27ae60", back: "#e67e22", chest: "#2980b9" };
+
+const INTERVALS = [
+  { label: "Warm-up", duration: 5 * 60, incline: 0, pace: "Easy, comfortable", type: "rest" },
+  { label: "Interval 1", duration: 3 * 60, incline: "2–3%", pace: "Brisk — can talk but feel it", type: "work" },
+  { label: "Recovery", duration: 2 * 60, incline: 0, pace: "Easy", type: "rest" },
+  { label: "Interval 2", duration: 3 * 60, incline: "2–3%", pace: "Brisk", type: "work" },
+  { label: "Recovery", duration: 2 * 60, incline: 0, pace: "Easy", type: "rest" },
+  { label: "Interval 3", duration: 3 * 60, incline: "3–4%", pace: "Brisk", type: "work" },
+  { label: "Recovery", duration: 2 * 60, incline: 0, pace: "Easy", type: "rest" },
+  { label: "Cool-down", duration: 5 * 60, incline: 0, pace: "Easy, slowing down", type: "rest" },
+];
+const TOTAL_SECONDS = INTERVALS.reduce((s, i) => s + i.duration, 0);
+
+const SETS = [
+  { id: "warmup", label: "Warm-up", detail: "5 min easy swim, any stroke, relaxed effort", target: "5 min", type: "rest", strokes: ["Any"], emoji: "🌊", wristNote: null },
+  { id: "kick", label: "Kick Drills", detail: "4 × 50m with kickboard — rotate freestyle, backstroke, breaststroke kick. Rest 20–30 sec between.", target: "4 × 50m", reps: 4, type: "drill", strokes: ["Freestyle kick", "Backstroke kick", "Breaststroke kick"], emoji: "🦵", wristNote: null },
+  { id: "pull", label: "Pull Drills", detail: "2 × 50m freestyle with pull buoy (legs float, arms only).", target: "2 × 50m", reps: 2, type: "drill", strokes: ["Freestyle (arms only)"], emoji: "💪", wristNote: "⚠️ Only if wrist feels completely comfortable — skip otherwise" },
+  { id: "main", label: "Main Set", detail: "4–6 × 50m alternating freestyle / backstroke, moderate effort. Rest 30–45 sec between.", target: "4–6 × 50m", reps: 6, type: "work", strokes: ["Freestyle", "Backstroke"], emoji: "🏊", wristNote: null },
+  { id: "breast", label: "Breaststroke Practice", detail: "2 × 50m easy pace — keep it gentle (breaststroke can load wrists/knees).", target: "2 × 50m", reps: 2, type: "work", strokes: ["Breaststroke"], emoji: "🐸", wristNote: "⚠️ Keep it gentle — can load wrists" },
+  { id: "cooldown", label: "Cool-down", detail: "5 min easy backstroke or freestyle, very relaxed.", target: "5 min", type: "rest", strokes: ["Backstroke", "Freestyle"], emoji: "😌", wristNote: null },
+];
+
+const STROKE_TIPS = {
+  Freestyle: { key: "Body rotation is the engine — hips should turn with each stroke. Keep head neutral.", muscles: "Lats, Shoulders, Core, Triceps", animFrames: ["🏊", "🤽", "🏊"], animLabel: "Reach → Pull → Recover" },
+  Backstroke: { key: "Eyes to the ceiling, hips stay high. Pinky enters first on each stroke.", muscles: "Shoulders (rear), Lats, Core", animFrames: ["🤽", "🌊", "🤽"], animLabel: "Hips Up → Rotate → Reach" },
+  Breaststroke: { key: "Frog-kick: knees together then kick out and sweep. Keep wrists relaxed, not stiff.", muscles: "Inner Thighs, Glutes, Chest, Triceps", animFrames: ["🐸", "🦵", "🐸"], animLabel: "Glide → Kick Out → Snap" },
+};
+
+const DRYLAND = [
+  { name: "Arm Circles", desc: "Forward & backward, small to large", category: "Shoulder Mobility", emoji: "⭕", muscles: "Deltoids, Rotator Cuff" },
+  { name: "Wall Slides", desc: "Back against wall, slide arms up/down", category: "Shoulder Mobility", emoji: "🧱", muscles: "Shoulders, Upper Back, Traps" },
+  { name: "Cat-Cow", desc: "Slow, controlled thoracic rotation", category: "Thoracic Rotation", emoji: "🐱", muscles: "Spine, Core" },
+  { name: "Torso Twists", desc: "Seated or standing, slow and controlled", category: "Thoracic Rotation", emoji: "🔄", muscles: "Obliques, Thoracic Spine" },
+  { name: "Resistance Band Rows", desc: "Anchor to door, pull elbows back — check wrist comfort first", category: "Back Strength", emoji: "🎗️", muscles: "Lats, Rhomboids, Rear Delts", wristNote: true },
+];
+
+const MEALS_LIST = [
+  { id: "breakfast", label: "Breakfast", emoji: "🌅", time: "7–9 AM" },
+  { id: "midmorning", label: "Mid-Morning Snack", emoji: "🍎", time: "10–11 AM" },
+  { id: "lunch", label: "Lunch", emoji: "☀️", time: "12–2 PM" },
+  { id: "afternoon", label: "Afternoon Snack", emoji: "🥛", time: "3–4 PM" },
+  { id: "dinner", label: "Dinner", emoji: "🌙", time: "6–8 PM" },
+  { id: "evening", label: "Evening (optional)", emoji: "⭐", time: "If hungry" },
+];
+const MEAL_TEMPLATE = {
+  breakfast: { protein: 1, grain: 1, fat: 0, dairy: 0, fruit: 0, notes: "1 egg + 1 slice whole grain toast + free veggies + herbal tea" },
+  midmorning: { protein: 0, grain: 0, fat: 1, dairy: 0, fruit: 1, notes: "Apple + 6 almonds — or skip if not hungry" },
+  lunch: { protein: 5, grain: 1.5, fat: 1, dairy: 0, fruit: 0, notes: "120–150g grilled chicken or fish + brown rice + salad + olive oil dressing" },
+  afternoon: { protein: 0, grain: 0, fat: 0, dairy: 1, fruit: 1, notes: "Lactose-free yogurt + fruit" },
+  dinner: { protein: 3.5, grain: 1, fat: 0, dairy: 0, fruit: 0, notes: "Fish / shrimp / lentils + free veggies + small grain portion" },
+  evening: { protein: 0, grain: 0, fat: 0, dairy: 1, fruit: 0, notes: "1 dairy unit or 1 fruit — only if genuinely hungry" },
+};
+const FOODS = {
+  protein: { label: "Protein", color: "#dc2626", bg: "#fef2f2", border: "#fecaca", unit: "1 unit ≈ 7g protein", items: ["Chicken/turkey breast (30g)", "Cooked fish (30g)", "Cooked shrimp (30g)", "1 whole egg", "2 egg whites", "Lactose-free cheese (30g)", "Dry soy protein (15g)", "Cooked legumes ½ cup"] },
+  grain: { label: "Grain/Starch", color: "#d97706", bg: "#fffbeb", border: "#fde68a", unit: "1 unit ≈ 15g carb", items: ["Whole grain bread (30g / ~1 slice)", "Brown rice ⅓ cup", "Oats / quinoa / barley ½ cup", "Boiled potato 1 (~90g)", "Whole-wheat pasta ½ cup"] },
+  fruit: { label: "Fruit", color: "#0284c7", bg: "#eff6ff", border: "#bfdbfe", unit: "1 unit ≈ 15g carb", items: ["Apple 1 medium (~120g)", "Banana 1 small (~120g)", "Orange 1 (~180g)", "Pear ½ large", "Kiwi or peach 1", "Strawberries/raspberries 1 cup", "Grapes ~17 small", "Melon/watermelon 1 cup"] },
+  dairy: { label: "Dairy (Lactose-Free)", color: "#7c3aed", bg: "#f5f3ff", border: "#ddd6fe", unit: "1 unit ≈ 12g carb, 8g protein", items: ["Lactose-free milk 1 cup", "Lactose-free yogurt ¾ cup", "Fortified soy milk 1 cup", "Lactose-free kefir 1 cup"] },
+  fat: { label: "Fat", color: "#059669", bg: "#ecfdf5", border: "#a7f3d0", unit: "1 unit ≈ 5g fat", items: ["Olive oil 1 tsp", "Almonds 6", "Walnuts 2", "Peanuts 10", "Avocado ¼", "Peanut butter 1 tbsp", "Seeds 1 tbsp"] },
+};
+const FREE_FOODS = ["Herbal tea", "Black coffee", "Mustard", "Vinegar", "Lemon juice", "Spices", "Sugar-free pickles", "Sparkling water", "Sugar-free jam (small)"];
+const FREE_VEG = ["Tomato", "Cucumber", "Lettuce", "Spinach", "Cabbage", "Cauliflower", "Broccoli", "Bell pepper", "Onion", "Leek", "Eggplant", "Zucchini", "Carrot", "Celery", "Mushroom", "Green beans"];
+
+const ACTIVITY_META = {
+  strength: { color: "#059669", bg: "#ecfdf5", label: "Strength", icon: "💪" },
+  treadmill: { color: "#2563eb", bg: "#eff6ff", label: "Treadmill", icon: "🏃" },
+  swim: { color: "#0284c7", bg: "#f0f9ff", label: "Swim", icon: "🏊" },
+  meal: { color: "#d97706", bg: "#fffbeb", label: "Meals", icon: "🥗" },
+};
+
+// ═════════════════════════════════════════════════════════════
+// SHARED UI COMPONENTS
+// ═════════════════════════════════════════════════════════════
+function AnimFrame({ frames, label, accentBg = "#ecfdf5", accentColor = "#059669" }) {
+  const [idx, setIdx] = useState(0);
+  const [running, setRunning] = useState(false);
+  const timerRef = useRef(null);
+  const toggle = () => {
+    if (running) { clearInterval(timerRef.current); setRunning(false); setIdx(0); }
+    else {
+      setRunning(true);
+      let i = 0;
+      timerRef.current = setInterval(() => { i = (i + 1) % frames.length; setIdx(i); }, 620);
+    }
+  };
+  useEffect(() => () => clearInterval(timerRef.current), []);
+  return (
+    <div style={{ textAlign: "center" }}>
+      <div style={{ fontSize: 50, minHeight: 66, display: "flex", alignItems: "center", justifyContent: "center" }}>{frames[idx]}</div>
+      <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 7 }}>{label}</div>
+      <button onClick={toggle} style={{ background: running ? "#fee2e2" : accentBg, color: running ? "#dc2626" : accentColor, border: "none", borderRadius: 20, padding: "4px 14px", fontSize: 11, cursor: "pointer", fontWeight: 700 }}>
+        {running ? "⏹ Stop" : "▶ Animate"}
+      </button>
+    </div>
+  );
+}
+
+function MuscleBody({ muscleMap }) {
+  const hi = (m) => muscleMap[m] ? MUSCLE_COLORS[m] || "#e05c5c" : "#d1d5db";
+  const dim = "#e5e7eb";
+  return (
+    <svg viewBox="0 0 120 260" width="90" height="185" style={{ display: "block", margin: "0 auto" }}>
+      <ellipse cx="60" cy="22" rx="16" ry="18" fill="#f3d5b5" stroke="#ccc" strokeWidth="1" />
+      <rect x="54" y="36" width="12" height="10" rx="3" fill="#f3d5b5" />
+      <rect x="38" y="46" width="44" height="60" rx="8" fill={hi("core")} opacity="0.9" />
+      <ellipse cx="52" cy="58" rx="10" ry="12" fill={muscleMap.chest ? hi("chest") : dim} opacity="0.7" />
+      <ellipse cx="68" cy="58" rx="10" ry="12" fill={muscleMap.chest ? hi("chest") : dim} opacity="0.7" />
+      <ellipse cx="34" cy="52" rx="10" ry="9" fill={hi("shoulders")} opacity="0.85" />
+      <ellipse cx="86" cy="52" rx="10" ry="9" fill={hi("shoulders")} opacity="0.85" />
+      <rect x="22" y="58" width="13" height="32" rx="6" fill={hi("biceps")} opacity="0.85" />
+      <rect x="85" y="58" width="13" height="32" rx="6" fill={hi("triceps")} opacity="0.85" />
+      <rect x="23" y="90" width="11" height="28" rx="5" fill={hi("forearms")} opacity="0.85" />
+      <rect x="86" y="90" width="11" height="28" rx="5" fill={hi("forearms")} opacity="0.85" />
+      <path d="M44,44 Q60,38 76,44 Q68,50 60,48 Q52,50 44,44Z" fill={hi("traps")} opacity="0.7" />
+      <rect x="40" y="104" width="40" height="20" rx="6" fill={hi("back")} opacity="0.7" />
+      <ellipse cx="52" cy="130" rx="13" ry="14" fill={hi("glutes")} opacity="0.85" />
+      <ellipse cx="68" cy="130" rx="13" ry="14" fill={hi("glutes")} opacity="0.85" />
+      <rect x="40" y="140" width="18" height="48" rx="8" fill={hi("quads")} opacity="0.85" />
+      <rect x="62" y="140" width="18" height="48" rx="8" fill={hi("quads")} opacity="0.85" />
+      <rect x="40" y="142" width="16" height="44" rx="7" fill={hi("hamstrings")} opacity="0.4" />
+      <rect x="64" y="142" width="16" height="44" rx="7" fill={hi("hamstrings")} opacity="0.4" />
+      <ellipse cx="49" cy="212" rx="10" ry="20" fill={hi("calves")} opacity="0.85" />
+      <ellipse cx="71" cy="212" rx="10" ry="20" fill={hi("calves")} opacity="0.85" />
+    </svg>
+  );
+}
+
+function Tabs({ tabs, active, onChange, color }) {
+  return (
+    <div style={{ display: "flex", background: "white", borderBottom: "1px solid #e5e7eb", overflowX: "auto" }}>
+      {tabs.map(t => (
+        <button key={t.id} onClick={() => onChange(t.id)} style={{ flex: "0 0 auto", padding: "11px 14px", border: "none", background: "none", fontWeight: active === t.id ? 700 : 400, color: active === t.id ? color : "#6b7280", borderBottom: active === t.id ? `2.5px solid ${color}` : "2.5px solid transparent", cursor: "pointer", fontSize: 12, whiteSpace: "nowrap" }}>
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ProgressBar({ pct, color }) {
+  return (
+    <div style={{ background: "#e5e7eb", borderRadius: 99, height: 6 }}>
+      <div style={{ background: color, height: 6, borderRadius: 99, width: `${pct}%`, transition: "width 0.4s" }} />
+    </div>
+  );
+}
+
+function SaveButton({ onClick, saved, color, label = "Save Session" }) {
+  return (
+    <button onClick={onClick} style={{ width: "100%", background: saved ? "#22c55e" : color, color: "white", border: "none", borderRadius: 12, padding: "14px", fontWeight: 700, fontSize: 15, cursor: "pointer", transition: "background 0.3s" }}>
+      {saved ? "✓ Saved to log!" : label}
+    </button>
+  );
+}
+
+function NotesInput({ value, onChange, placeholder }) {
+  return (
+    <textarea value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder}
+      style={{ width: "100%", borderRadius: 10, border: "1.5px solid #e5e7eb", padding: "10px", fontSize: 13, resize: "vertical", minHeight: 72, boxSizing: "border-box", fontFamily: "inherit", marginBottom: 12 }} />
+  );
+}
+
+function EmptyState({ emoji, text }) {
+  return (
+    <div style={{ textAlign: "center", padding: "40px 0", color: "#9ca3af" }}>
+      <div style={{ fontSize: 42 }}>{emoji}</div>
+      <div style={{ marginTop: 12, fontSize: 14 }}>{text}</div>
+    </div>
+  );
+}
+
+function BackBar({ color, onBack, label }) {
+  return (
+    <button onClick={onBack} style={{ display: "flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.15)", border: "none", borderRadius: 10, padding: "6px 12px", color: "white", cursor: "pointer", fontSize: 13, fontWeight: 600, marginBottom: 14 }}>
+      ← {label || "Back to today"}
+    </button>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// STRENGTH SCREEN
+// ═════════════════════════════════════════════════════════════
+function ExerciseCard({ ex, done, onToggle, sets, onSetChange }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ background: done ? "#f0fdf4" : "#fff", border: `1.5px solid ${done ? "#86efac" : "#e5e7eb"}`, borderRadius: 14, marginBottom: 10, overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", cursor: "pointer" }} onClick={() => setOpen(!open)}>
+        <button onClick={e => { e.stopPropagation(); onToggle(); }} style={{ width: 26, height: 26, borderRadius: "50%", border: `2px solid ${done ? "#22c55e" : "#d1d5db"}`, background: done ? "#22c55e" : "white", color: "white", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, flexShrink: 0, fontWeight: 700 }}>{done ? "✓" : ""}</button>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, color: "#111827" }}>{ex.name}</div>
+          <div style={{ fontSize: 12, color: "#6b7280" }}>{ex.reps} • {ex.muscles.join(", ")}</div>
+        </div>
+        <span style={{ fontSize: 16, color: "#9ca3af" }}>{open ? "▲" : "▼"}</span>
+      </div>
+      {open && (
+        <div style={{ padding: "0 16px 16px", borderTop: "1px solid #f3f4f6" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginTop: 14 }}>
+            <AnimFrame frames={ex.animFrames} label={ex.animLabel} accentBg="#ecfdf5" accentColor="#059669" />
+            <MuscleBody muscleMap={ex.muscleMap} />
+          </div>
+          <div style={{ background: "#f9fafb", borderRadius: 8, padding: "8px 12px", fontSize: 12, color: "#374151", marginTop: 12, lineHeight: 1.5 }}>💡 {ex.notes}</div>
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Log sets:</div>
+            <div style={{ display: "flex", gap: 10 }}>
+              {[1, 2, 3].map(s => (
+                <label key={s} style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, cursor: "pointer" }}>
+                  <input type="checkbox" checked={sets >= s} onChange={() => onSetChange(sets >= s ? s - 1 : s)} style={{ accentColor: "#22c55e" }} />
+                  Set {s}
+                </label>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StrengthScreen({ data, update, onBack }) {
+  const [tab, setTab] = useState("session");
+  const [saved, setSaved] = useState(false);
+  const draft = data.draft.strength;
+  const history = data.strength.history;
+  const completed = EXERCISES.filter(e => draft.done[e.id]).length;
+
+  const setDraft = (patch) => update(d => ({ ...d, draft: { ...d.draft, strength: { ...d.draft.strength, ...patch } } }));
+
+  const save = () => {
+    update(d => ({
+      ...d,
+      strength: { history: [{ date: dateKey(), round: draft.round, completed, total: EXERCISES.length, notes: draft.notes }, ...d.strength.history] },
+      draft: { ...d.draft, strength: { done: {}, sets: {}, round: 1, notes: "" } },
+    }));
+    setSaved(true); setTimeout(() => setSaved(false), 1800);
+  };
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #065f46 0%, #059669 100%)", padding: "22px 20px 18px", color: "white" }}>
+        <BackBar color="#059669" onBack={onBack} />
+        <div style={{ fontSize: 11, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase" }}>Strength Training</div>
+        <div style={{ fontSize: 21, fontWeight: 800, marginTop: 2 }}>💪 Circuit Tracker</div>
+        <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 16px", textAlign: "center" }}>
+            <div style={{ fontSize: 21, fontWeight: 800 }}>{completed}/{EXERCISES.length}</div>
+            <div style={{ fontSize: 11, opacity: 0.8 }}>Exercises</div>
+          </div>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 16px", flex: 1 }}>
+            <div style={{ fontSize: 12, marginBottom: 6, opacity: 0.85 }}>Round target:</div>
+            <div style={{ display: "flex", gap: 6 }}>
+              {[1, 2, 3].map(r => (
+                <button key={r} onClick={() => setDraft({ round: r })} style={{ background: draft.round === r ? "white" : "rgba(255,255,255,0.2)", color: draft.round === r ? "#065f46" : "white", border: "none", borderRadius: 8, padding: "4px 12px", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>{r}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+      <Tabs tabs={[{ id: "session", label: "📋 Session" }, { id: "history", label: "📅 History" }]} active={tab} onChange={setTab} color="#059669" />
+      <div style={{ padding: 16 }}>
+        {tab === "session" ? (
+          <>
+            <div style={{ marginBottom: 14 }}><ProgressBar pct={(completed / EXERCISES.length) * 100} color="#22c55e" /></div>
+            {EXERCISES.map(ex => (
+              <ExerciseCard key={ex.id} ex={ex} done={!!draft.done[ex.id]} onToggle={() => setDraft({ done: { ...draft.done, [ex.id]: !draft.done[ex.id] } })} sets={draft.sets[ex.id] || 0} onSetChange={v => setDraft({ sets: { ...draft.sets, [ex.id]: v } })} />
+            ))}
+            <div style={{ marginTop: 14 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Session notes:</div>
+              <NotesInput value={draft.notes} onChange={v => setDraft({ notes: v })} placeholder="How did it feel? Any pain? Modifications?" />
+              <SaveButton onClick={save} saved={saved} color="#059669" />
+            </div>
+          </>
+        ) : (
+          history.length === 0 ? <EmptyState emoji="🏋️" text="No sessions logged yet. Complete your first workout!" /> :
+            history.map((s, i) => (
+              <div key={i} style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 10, border: "1px solid #e5e7eb" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{dateDisplay(s.date)}</div>
+                  <div style={{ background: "#ecfdf5", color: "#059669", borderRadius: 99, padding: "2px 10px", fontSize: 12, fontWeight: 600 }}>Round {s.round}</div>
+                </div>
+                <div style={{ color: "#6b7280", fontSize: 13, marginTop: 4 }}>✓ {s.completed}/{s.total} exercises</div>
+                {s.notes && <div style={{ fontSize: 12, color: "#374151", marginTop: 6, fontStyle: "italic" }}>"{s.notes}"</div>}
+              </div>
+            ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// TREADMILL SCREEN
+// ═════════════════════════════════════════════════════════════
+function TreadmillScreen({ data, update, onBack }) {
+  const [tab, setTab] = useState("timer");
+  const [running, setRunning] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const draft = data.draft.treadmill;
+  const history = data.treadmill.history;
+  const ref = useRef(null);
+
+  const setDraft = (patch) => update(d => ({ ...d, draft: { ...d.draft, treadmill: { ...d.draft.treadmill, ...patch } } }));
+
+  useEffect(() => {
+    if (running) {
+      ref.current = setInterval(() => {
+        update(d => {
+          const cur = d.draft.treadmill;
+          let { elapsed, ciIdx, ciElapsed } = cur;
+          if (elapsed >= TOTAL_SECONDS - 1) {
+            clearInterval(ref.current);
+            setRunning(false);
+            return { ...d, draft: { ...d.draft, treadmill: { ...cur, elapsed: TOTAL_SECONDS } } };
+          }
+          elapsed += 1;
+          const dur = INTERVALS[ciIdx]?.duration || 60;
+          if (ciElapsed >= dur - 1) { ciIdx = Math.min(ciIdx + 1, INTERVALS.length - 1); ciElapsed = 0; }
+          else ciElapsed += 1;
+          return { ...d, draft: { ...d.draft, treadmill: { ...cur, elapsed, ciIdx, ciElapsed } } };
+        });
+      }, 1000);
+    } else clearInterval(ref.current);
+    return () => clearInterval(ref.current);
+  }, [running]);
+
+  const reset = () => { setRunning(false); setDraft({ elapsed: 0, ciIdx: 0, ciElapsed: 0 }); };
+  const save = () => {
+    update(d => ({
+      ...d,
+      treadmill: { history: [{ date: dateKey(), elapsed: d.draft.treadmill.elapsed, feel: d.draft.treadmill.feel, notes: d.draft.treadmill.notes }, ...d.treadmill.history] },
+      draft: { ...d.draft, treadmill: { elapsed: 0, ciIdx: 0, ciElapsed: 0, notes: "", feel: null } },
+    }));
+    setRunning(false);
+    setSaved(true); setTimeout(() => setSaved(false), 1800);
+  };
+
+  const ci = INTERVALS[draft.ciIdx] || INTERVALS[0];
+  const isWork = ci.type === "work";
+  const ciRemaining = ci.duration - draft.ciElapsed;
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #1e3a5f 0%, #2563eb 100%)", padding: "22px 20px 18px", color: "white" }}>
+        <BackBar color="#2563eb" onBack={onBack} />
+        <div style={{ fontSize: 11, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase" }}>Cardio</div>
+        <div style={{ fontSize: 21, fontWeight: 800, marginTop: 2 }}>🏃 Treadmill Tracker</div>
+        <div style={{ background: "rgba(255,255,255,0.12)", borderRadius: 12, padding: "10px 14px", marginTop: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 5 }}>
+            <span>Total progress</span><span>{fmt(draft.elapsed)} / {fmt(TOTAL_SECONDS)}</span>
+          </div>
+          <div style={{ background: "rgba(255,255,255,0.2)", borderRadius: 99, height: 7 }}>
+            <div style={{ background: "white", height: 7, borderRadius: 99, width: `${Math.min((draft.elapsed / TOTAL_SECONDS) * 100, 100)}%`, transition: "width 0.5s" }} />
+          </div>
+        </div>
+      </div>
+      <Tabs tabs={[{ id: "timer", label: "🎯 Timer" }, { id: "plan", label: "📋 Plan" }, { id: "history", label: "📅 History" }]} active={tab} onChange={setTab} color="#2563eb" />
+      <div style={{ padding: 16 }}>
+        {tab === "timer" && (
+          <>
+            <div style={{ background: isWork ? "linear-gradient(135deg,#1e3a5f,#2563eb)" : "linear-gradient(135deg,#374151,#6b7280)", borderRadius: 18, padding: "22px", color: "white", textAlign: "center", marginBottom: 14 }}>
+              <div style={{ fontSize: 11, opacity: 0.8, textTransform: "uppercase", letterSpacing: 2 }}>{isWork ? "🔥 WORK" : "😮‍💨 RECOVERY"}</div>
+              <div style={{ fontSize: 26, fontWeight: 800, marginTop: 4 }}>{ci.label}</div>
+              <div style={{ fontSize: 50, fontWeight: 900, marginTop: 6, fontVariantNumeric: "tabular-nums" }}>{fmt(ciRemaining)}</div>
+              <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 99, height: 6, marginTop: 10 }}>
+                <div style={{ background: "white", height: 6, borderRadius: 99, width: `${Math.min((draft.ciElapsed / ci.duration) * 100, 100)}%`, transition: "width 0.5s" }} />
+              </div>
+              <div style={{ marginTop: 10, fontSize: 13, opacity: 0.9 }}>📐 Incline: {ci.incline || "0%"} — {ci.pace}</div>
+            </div>
+            {draft.ciIdx < INTERVALS.length - 1 && (
+              <div style={{ background: "white", borderRadius: 12, padding: "12px 16px", marginBottom: 14, border: "1px solid #e5e7eb" }}>
+                <div style={{ fontSize: 11, color: "#9ca3af", marginBottom: 3 }}>NEXT UP</div>
+                <div style={{ fontWeight: 600, fontSize: 14 }}>{INTERVALS[draft.ciIdx + 1]?.label}</div>
+                <div style={{ fontSize: 12, color: "#6b7280" }}>{fmt(INTERVALS[draft.ciIdx + 1]?.duration)} · Incline: {INTERVALS[draft.ciIdx + 1]?.incline || "0%"}</div>
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
+              <button onClick={() => setRunning(!running)} style={{ flex: 2, background: running ? "#dc2626" : "#2563eb", color: "white", border: "none", borderRadius: 12, padding: "15px", fontWeight: 800, fontSize: 16, cursor: "pointer" }}>
+                {running ? "⏸ Pause" : draft.elapsed === 0 ? "▶ Start" : "▶ Resume"}
+              </button>
+              <button onClick={reset} style={{ flex: 1, background: "#f3f4f6", color: "#374151", border: "none", borderRadius: 12, padding: "15px", fontWeight: 600, cursor: "pointer" }}>↺ Reset</button>
+            </div>
+            <div style={{ background: "white", borderRadius: 12, padding: "12px 14px", marginBottom: 14, border: "1px solid #e5e7eb" }}>
+              <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>How does it feel?</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {["😖 Hard", "😐 OK", "😊 Good", "🔥 Great"].map(f => (
+                  <button key={f} onClick={() => setDraft({ feel: f })} style={{ flex: 1, padding: "7px 2px", border: "none", borderRadius: 8, background: draft.feel === f ? "#dbeafe" : "#f9fafb", color: draft.feel === f ? "#1e40af" : "#6b7280", fontWeight: draft.feel === f ? 700 : 400, cursor: "pointer", fontSize: 10, outline: draft.feel === f ? "1.5px solid #3b82f6" : "none" }}>{f}</button>
+                ))}
+              </div>
+            </div>
+            <NotesInput value={draft.notes} onChange={v => setDraft({ notes: v })} placeholder="Notes — nausea? dizziness? modifications?" />
+            <SaveButton onClick={save} saved={saved} color="#2563eb" />
+          </>
+        )}
+        {tab === "plan" && (
+          <>
+            <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 12 }}>~25–30 min incline interval walk</div>
+            {INTERVALS.map((iv, i) => (
+              <div key={i} style={{ background: i === draft.ciIdx ? "#eff6ff" : "white", border: `1.5px solid ${i === draft.ciIdx ? "#3b82f6" : "#e5e7eb"}`, borderRadius: 12, padding: "12px 14px", marginBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ width: 34, height: 34, borderRadius: "50%", background: iv.type === "work" ? "#1e3a5f" : "#e5e7eb", display: "flex", alignItems: "center", justifyContent: "center", color: iv.type === "work" ? "white" : "#374151", fontWeight: 800, fontSize: 12, flexShrink: 0 }}>
+                  {i === draft.ciIdx ? "▶" : fmt(iv.duration).split(":")[0]}
+                </div>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{iv.label}</div>
+                  <div style={{ fontSize: 12, color: "#6b7280" }}>{fmt(iv.duration)} · Incline: {iv.incline || "0%"} · {iv.pace}</div>
+                </div>
+                {iv.type === "work" && <div style={{ background: "#fee2e2", color: "#dc2626", borderRadius: 99, padding: "2px 8px", fontSize: 10, fontWeight: 700 }}>WORK</div>}
+              </div>
+            ))}
+            <div style={{ background: "#fef3c7", borderRadius: 12, padding: 12, marginTop: 8, border: "1px solid #fde68a", fontSize: 13, color: "#92400e" }}>⚠️ If you feel dizzy or nauseous — stop, walk flat, rehydrate.</div>
+          </>
+        )}
+        {tab === "history" && (
+          history.length === 0 ? <EmptyState emoji="🏃" text="No sessions logged yet. Lace up and go!" /> :
+            history.map((s, i) => (
+              <div key={i} style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 10, border: "1px solid #e5e7eb" }}>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{dateDisplay(s.date)}</div>
+                  {s.feel && <div style={{ fontSize: 13 }}>{s.feel}</div>}
+                </div>
+                <div style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>⏱ {fmt(s.elapsed)} completed</div>
+                {s.notes && <div style={{ fontSize: 12, color: "#374151", marginTop: 6, fontStyle: "italic" }}>"{s.notes}"</div>}
+              </div>
+            ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// SWIM SCREEN
+// ═════════════════════════════════════════════════════════════
+function SwimScreen({ data, update, onBack }) {
+  const [tab, setTab] = useState("session");
+  const [strokeView, setStrokeView] = useState("Freestyle");
+  const [saved, setSaved] = useState(false);
+  const [expanded, setExpanded] = useState({});
+  const draft = data.draft.swim;
+  const history = data.swim.history;
+  const completed = SETS.filter(s => draft.done[s.id] || draft.skipped[s.id]).length;
+
+  const setDraft = (patch) => update(d => ({ ...d, draft: { ...d.draft, swim: { ...d.draft.swim, ...patch } } }));
+
+  const save = () => {
+    update(d => ({
+      ...d,
+      swim: { history: [{ date: dateKey(), completed, total: SETS.length, feel: d.draft.swim.feel, notes: d.draft.swim.notes }, ...d.swim.history] },
+      draft: { ...d.draft, swim: { done: {}, laps: {}, skipped: {}, notes: "", feel: null } },
+    }));
+    setSaved(true); setTimeout(() => setSaved(false), 1800);
+  };
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #0c4a6e 0%, #0284c7 100%)", padding: "22px 20px 18px", color: "white" }}>
+        <BackBar color="#0284c7" onBack={onBack} />
+        <div style={{ fontSize: 11, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase" }}>Swimming</div>
+        <div style={{ fontSize: 21, fontWeight: 800, marginTop: 2 }}>🏊 Pool Session Tracker</div>
+        <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 16px", textAlign: "center", flex: 1 }}>
+            <div style={{ fontSize: 21, fontWeight: 800 }}>{completed}/{SETS.length}</div>
+            <div style={{ fontSize: 11, opacity: 0.8 }}>Sets done</div>
+          </div>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 16px", textAlign: "center", flex: 1 }}>
+            <div style={{ fontSize: 21, fontWeight: 800 }}>~35–40</div>
+            <div style={{ fontSize: 11, opacity: 0.8 }}>Min total</div>
+          </div>
+        </div>
+        <div style={{ background: "rgba(255,255,255,0.1)", borderRadius: 99, height: 6, marginTop: 14 }}>
+          <div style={{ background: "white", height: 6, borderRadius: 99, width: `${(completed / SETS.length) * 100}%`, transition: "width 0.4s" }} />
+        </div>
+      </div>
+      <Tabs tabs={[{ id: "session", label: "📋 Session" }, { id: "strokes", label: "🏊 Strokes" }, { id: "dryland", label: "🏋️ Dryland" }, { id: "history", label: "📅 History" }]} active={tab} onChange={setTab} color="#0284c7" />
+      <div style={{ padding: 16 }}>
+        {tab === "session" && (
+          <>
+            {SETS.map(s => {
+              const isDone = !!draft.done[s.id], isSkip = !!draft.skipped[s.id], isOpen = !!expanded[s.id];
+              const lapCount = draft.laps[s.id] || 0;
+              return (
+                <div key={s.id} style={{ background: isSkip ? "#f9fafb" : isDone ? "#f0f9ff" : "white", border: `1.5px solid ${isDone ? "#38bdf8" : isSkip ? "#e5e7eb" : "#e0f2fe"}`, borderRadius: 14, marginBottom: 10, overflow: "hidden", opacity: isSkip ? 0.6 : 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", cursor: "pointer" }} onClick={() => setExpanded(e => ({ ...e, [s.id]: !e[s.id] }))}>
+                    <button onClick={ev => { ev.stopPropagation(); setDraft({ done: { ...draft.done, [s.id]: !draft.done[s.id] } }); }} style={{ width: 26, height: 26, borderRadius: "50%", border: `2px solid ${isDone ? "#0284c7" : "#d1d5db"}`, background: isDone ? "#0284c7" : "white", color: "white", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, flexShrink: 0, fontWeight: 700 }}>{isDone ? "✓" : ""}</button>
+                    <div style={{ fontSize: 20 }}>{s.emoji}</div>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14, color: "#0c4a6e" }}>{s.label}</div>
+                      <div style={{ fontSize: 11, color: "#6b7280" }}>{s.target} · {s.strokes.join(", ")}</div>
+                    </div>
+                    {s.wristNote && <span style={{ fontSize: 16 }}>⚠️</span>}
+                    <span style={{ fontSize: 16, color: "#9ca3af" }}>{isOpen ? "▲" : "▼"}</span>
+                  </div>
+                  {isOpen && (
+                    <div style={{ padding: "0 14px 14px", borderTop: "1px solid #f0f9ff" }}>
+                      <div style={{ fontSize: 13, color: "#374151", marginTop: 10, lineHeight: 1.6 }}>{s.detail}</div>
+                      {s.wristNote && <div style={{ background: "#fef3c7", borderRadius: 8, padding: "8px 10px", marginTop: 8, fontSize: 12, color: "#92400e" }}>{s.wristNote}</div>}
+                      {s.reps && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 12 }}>
+                          <button onClick={() => setDraft({ laps: { ...draft.laps, [s.id]: Math.max(0, lapCount - 1) } })} style={{ width: 32, height: 32, borderRadius: "50%", border: "1.5px solid #e5e7eb", background: "white", cursor: "pointer", fontSize: 18 }}>−</button>
+                          <div style={{ flex: 1, textAlign: "center" }}>
+                            <div style={{ fontSize: 22, fontWeight: 800, color: lapCount >= s.reps ? "#0284c7" : "#111827" }}>{lapCount}<span style={{ fontSize: 13, color: "#9ca3af" }}>/{s.reps}</span></div>
+                            <div style={{ fontSize: 11, color: "#6b7280" }}>laps completed</div>
+                          </div>
+                          <button onClick={() => setDraft({ laps: { ...draft.laps, [s.id]: Math.min(s.reps, lapCount + 1) } })} style={{ width: 32, height: 32, borderRadius: "50%", border: "1.5px solid #0284c7", background: "#0284c7", cursor: "pointer", fontSize: 18, color: "white" }}>+</button>
+                        </div>
+                      )}
+                      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                        <button onClick={() => setDraft({ done: { ...draft.done, [s.id]: !draft.done[s.id] } })} style={{ flex: 2, background: isDone ? "#e0f2fe" : "#0284c7", color: isDone ? "#0284c7" : "white", border: "none", borderRadius: 8, padding: "8px", fontWeight: 700, cursor: "pointer", fontSize: 13 }}>{isDone ? "✓ Done" : "Mark Done"}</button>
+                        <button onClick={() => setDraft({ skipped: { ...draft.skipped, [s.id]: !draft.skipped[s.id] } })} style={{ flex: 1, background: "#f3f4f6", color: "#6b7280", border: "none", borderRadius: 8, padding: "8px", fontWeight: 600, cursor: "pointer", fontSize: 13 }}>{isSkip ? "Unskip" : "Skip"}</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <div style={{ marginTop: 6 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 8 }}>How did it feel?</div>
+              <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                {["😖 Tough", "😐 Okay", "😊 Good", "💧 Flowed"].map(f => (
+                  <button key={f} onClick={() => setDraft({ feel: f })} style={{ flex: 1, padding: "7px 2px", border: "none", borderRadius: 8, background: draft.feel === f ? "#dbeafe" : "#f0f9ff", color: draft.feel === f ? "#0c4a6e" : "#6b7280", fontWeight: draft.feel === f ? 700 : 400, cursor: "pointer", fontSize: 10, outline: draft.feel === f ? "1.5px solid #38bdf8" : "none" }}>{f}</button>
+                ))}
+              </div>
+              <NotesInput value={draft.notes} onChange={v => setDraft({ notes: v })} placeholder="Notes — wrist comfort? breathing? technique?" />
+              <SaveButton onClick={save} saved={saved} color="#0284c7" />
+            </div>
+          </>
+        )}
+        {tab === "strokes" && (
+          <>
+            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              {Object.keys(STROKE_TIPS).map(s => (
+                <button key={s} onClick={() => setStrokeView(s)} style={{ flex: 1, padding: "9px 4px", border: "none", borderRadius: 10, background: strokeView === s ? "#0284c7" : "#e0f2fe", color: strokeView === s ? "white" : "#0c4a6e", fontWeight: 700, cursor: "pointer", fontSize: 12 }}>{s}</button>
+              ))}
+            </div>
+            {(() => {
+              const tip = STROKE_TIPS[strokeView];
+              return (
+                <div style={{ background: "white", borderRadius: 16, padding: 20, border: "1px solid #e0f2fe" }}>
+                  <AnimFrame frames={tip.animFrames} label={tip.animLabel} accentBg="#e0f2fe" accentColor="#0284c7" />
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ fontWeight: 700, fontSize: 15, color: "#0c4a6e", marginBottom: 8 }}>{strokeView}</div>
+                    <div style={{ background: "#f0f9ff", borderRadius: 10, padding: 12, fontSize: 13, color: "#374151", lineHeight: 1.7 }}>{tip.key}</div>
+                    <div style={{ marginTop: 10 }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "#6b7280", marginBottom: 3 }}>MUSCLES WORKED</div>
+                      <div style={{ fontSize: 13, color: "#0c4a6e", fontWeight: 600 }}>{tip.muscles}</div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+          </>
+        )}
+        {tab === "dryland" && (
+          <>
+            <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 12, lineHeight: 1.6 }}>Build shoulder mobility, back strength, and core control that make swimming feel easier.</div>
+            {DRYLAND.map((d, i) => (
+              <div key={i} style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 10, border: "1px solid #e0f2fe" }}>
+                <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+                  <div style={{ fontSize: 26 }}>{d.emoji}</div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 700, fontSize: 14, color: "#0c4a6e" }}>{d.name}</div>
+                    <div style={{ fontSize: 11, color: "#0284c7", textTransform: "uppercase", letterSpacing: 1, marginBottom: 4 }}>{d.category}</div>
+                    <div style={{ fontSize: 13, color: "#374151" }}>{d.desc}</div>
+                    <div style={{ fontSize: 11, color: "#6b7280", marginTop: 4 }}>🎯 {d.muscles}</div>
+                    {d.wristNote && <div style={{ background: "#fef3c7", borderRadius: 6, padding: "5px 8px", marginTop: 6, fontSize: 11, color: "#92400e" }}>⚠️ Check wrist comfort first; skip if uncomfortable</div>}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </>
+        )}
+        {tab === "history" && (
+          history.length === 0 ? <EmptyState emoji="🌊" text="No sessions logged yet. Dive in!" /> :
+            history.map((s, i) => (
+              <div key={i} style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 10, border: "1px solid #e0f2fe" }}>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{dateDisplay(s.date)}</div>
+                  {s.feel && <div style={{ fontSize: 13 }}>{s.feel}</div>}
+                </div>
+                <div style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>✓ {s.completed}/{s.total} sets</div>
+                {s.notes && <div style={{ fontSize: 12, color: "#374151", marginTop: 6, fontStyle: "italic" }}>"{s.notes}"</div>}
+              </div>
+            ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// MEAL SCREEN
+// ═════════════════════════════════════════════════════════════
+function MealCard({ meal, template, done, onDone, actual, onActualChange }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ background: done ? "#f0fdf4" : "white", border: `1.5px solid ${done ? "#86efac" : "#e5e7eb"}`, borderRadius: 14, marginBottom: 10, overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", cursor: "pointer" }} onClick={() => setOpen(!open)}>
+        <button onClick={e => { e.stopPropagation(); onDone(); }} style={{ width: 26, height: 26, borderRadius: "50%", border: `2px solid ${done ? "#22c55e" : "#d1d5db"}`, background: done ? "#22c55e" : "white", color: "white", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, flexShrink: 0, fontWeight: 700 }}>{done ? "✓" : ""}</button>
+        <div style={{ fontSize: 22 }}>{meal.emoji}</div>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, color: "#111827" }}>{meal.label}</div>
+          <div style={{ fontSize: 11, color: "#9ca3af" }}>{meal.time}</div>
+        </div>
+        <span style={{ fontSize: 16, color: "#9ca3af" }}>{open ? "▲" : "▼"}</span>
+      </div>
+      {open && (
+        <div style={{ padding: "0 14px 14px", borderTop: "1px solid #f3f4f6" }}>
+          <div style={{ background: "#f9fafb", borderRadius: 8, padding: "10px", marginTop: 12, fontSize: 12, color: "#374151", lineHeight: 1.6 }}>💡 {template.notes}</div>
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 8, textTransform: "uppercase", letterSpacing: 1 }}>Log what you ate:</div>
+            {Object.entries(FOODS).map(([key, g]) => {
+              const target = template[key] || 0;
+              if (!target) return null;
+              const val = actual[key] || 0;
+              return (
+                <div key={key} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                  <div style={{ flex: 1, fontSize: 12, color: g.color, fontWeight: 600 }}>{g.label.split("/")[0].trim()}</div>
+                  <div style={{ fontSize: 11, color: "#9ca3af" }}>/{target}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button onClick={() => onActualChange(key, Math.max(0, val - 0.5))} style={{ width: 24, height: 24, borderRadius: "50%", border: "1px solid #e5e7eb", background: "white", cursor: "pointer", fontSize: 16 }}>−</button>
+                    <span style={{ minWidth: 24, textAlign: "center", fontWeight: 700, fontSize: 14, color: val >= target ? g.color : "#374151" }}>{val}</span>
+                    <button onClick={() => onActualChange(key, val + 0.5)} style={{ width: 24, height: 24, borderRadius: "50%", border: `1px solid ${g.color}`, background: g.bg, cursor: "pointer", fontSize: 16, color: g.color }}>+</button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MealScreen({ data, update, onBack }) {
+  const [tab, setTab] = useState("today");
+  const [saved, setSaved] = useState(false);
+  const [exchGroup, setExchGroup] = useState("protein");
+  const draft = data.draft.meal;
+  const history = data.meal.history;
+  const doneMeals = Object.values(draft.mealDone).filter(Boolean).length;
+
+  const setDraft = (patch) => update(d => ({ ...d, draft: { ...d.draft, meal: { ...d.draft.meal, ...patch } } }));
+
+  const save = () => {
+    update(d => ({
+      ...d,
+      meal: { history: [{ date: dateKey(), meals: doneMeals, totalMeals: MEALS_LIST.length, water: d.draft.meal.water, nausea: d.draft.meal.nausea, hunger: d.draft.meal.hunger, notes: d.draft.meal.notes }, ...d.meal.history] },
+      draft: { ...d.draft, meal: { mealDone: {}, mealActuals: {}, water: 0, nausea: null, hunger: null, notes: "" } },
+    }));
+    setSaved(true); setTimeout(() => setSaved(false), 1800);
+  };
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #78350f 0%, #d97706 100%)", padding: "22px 20px 18px", color: "white" }}>
+        <BackBar color="#d97706" onBack={onBack} />
+        <div style={{ fontSize: 11, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase" }}>Nutrition</div>
+        <div style={{ fontSize: 21, fontWeight: 800, marginTop: 2 }}>🥗 Meal Plan Tracker</div>
+        <div style={{ display: "flex", gap: 10, marginTop: 14 }}>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 16px", textAlign: "center", flex: 1 }}>
+            <div style={{ fontSize: 21, fontWeight: 800 }}>{doneMeals}/{MEALS_LIST.length}</div>
+            <div style={{ fontSize: 11, opacity: 0.8 }}>Meals logged</div>
+          </div>
+          <div style={{ background: "rgba(255,255,255,0.15)", borderRadius: 10, padding: "8px 14px", flex: 1 }}>
+            <div style={{ fontSize: 11, opacity: 0.8, marginBottom: 6 }}>💧 Water (glasses)</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button onClick={() => setDraft({ water: Math.max(0, draft.water - 1) })} style={{ background: "rgba(255,255,255,0.2)", border: "none", color: "white", width: 26, height: 26, borderRadius: "50%", cursor: "pointer", fontSize: 16 }}>−</button>
+              <span style={{ fontSize: 22, fontWeight: 800 }}>{draft.water}</span>
+              <button onClick={() => setDraft({ water: draft.water + 1 })} style={{ background: "rgba(255,255,255,0.3)", border: "none", color: "white", width: 26, height: 26, borderRadius: "50%", cursor: "pointer", fontSize: 16 }}>+</button>
+            </div>
+          </div>
+        </div>
+        {draft.water < 8 && <div style={{ background: "rgba(255,255,255,0.12)", borderRadius: 8, padding: "7px 12px", marginTop: 10, fontSize: 12 }}>💡 Aim for 8+ glasses — dehydration is more common on Spartina.</div>}
+      </div>
+      <Tabs tabs={[{ id: "today", label: "📋 Today" }, { id: "exchanges", label: "🔄 Exchanges" }, { id: "free", label: "🆓 Free" }, { id: "history", label: "📅 History" }]} active={tab} onChange={setTab} color="#d97706" />
+      <div style={{ padding: 16 }}>
+        {tab === "today" && (
+          <>
+            <div style={{ background: "#fffbeb", borderRadius: 12, padding: 12, marginBottom: 14, border: "1px solid #fde68a", fontSize: 13, color: "#92400e", lineHeight: 1.5 }}>
+              ⚠️ On Spartina, appetite may be lower. If you can't finish a meal, that's okay — prioritise <strong>protein + fluids</strong>.
+            </div>
+            {MEALS_LIST.map(m => (
+              <MealCard
+                key={m.id}
+                meal={m}
+                template={MEAL_TEMPLATE[m.id]}
+                done={!!draft.mealDone[m.id]}
+                onDone={() => setDraft({ mealDone: { ...draft.mealDone, [m.id]: !draft.mealDone[m.id] } })}
+                actual={draft.mealActuals[m.id] || {}}
+                onActualChange={(key, val) => setDraft({ mealActuals: { ...draft.mealActuals, [m.id]: { ...(draft.mealActuals[m.id] || {}), [key]: val } } })}
+              />
+            ))}
+            <div style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 14, border: "1px solid #e5e7eb" }}>
+              <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10 }}>How's your day going?</div>
+              <div style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6 }}>Nausea today:</div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {["None", "Mild", "Moderate", "Bad"].map(n => (
+                    <button key={n} onClick={() => setDraft({ nausea: n })} style={{ flex: 1, padding: "6px 4px", border: "none", borderRadius: 8, background: draft.nausea === n ? "#fef3c7" : "#f9fafb", color: draft.nausea === n ? "#78350f" : "#6b7280", fontWeight: draft.nausea === n ? 700 : 400, cursor: "pointer", fontSize: 11, outline: draft.nausea === n ? "1.5px solid #d97706" : "none" }}>{n}</button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6 }}>Hunger level:</div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {["Not at all", "Low", "Normal", "Hungry"].map(h => (
+                    <button key={h} onClick={() => setDraft({ hunger: h })} style={{ flex: 1, padding: "6px 2px", border: "none", borderRadius: 8, background: draft.hunger === h ? "#fffbeb" : "#f9fafb", color: draft.hunger === h ? "#78350f" : "#6b7280", fontWeight: draft.hunger === h ? 700 : 400, cursor: "pointer", fontSize: 10, outline: draft.hunger === h ? "1.5px solid #d97706" : "none" }}>{h}</button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <NotesInput value={draft.notes} onChange={v => setDraft({ notes: v })} placeholder="Day notes — energy, digestion, anything unusual?" />
+            <SaveButton onClick={save} saved={saved} color="#d97706" label="Save Day" />
+          </>
+        )}
+        {tab === "exchanges" && (
+          <>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+              {Object.keys(FOODS).map(k => (
+                <button key={k} onClick={() => setExchGroup(k)} style={{ padding: "6px 12px", border: "none", borderRadius: 99, background: exchGroup === k ? FOODS[k].color : FOODS[k].bg, color: exchGroup === k ? "white" : FOODS[k].color, fontWeight: 700, cursor: "pointer", fontSize: 12, outline: `1.5px solid ${FOODS[k].border}` }}>
+                  {FOODS[k].label.split("/")[0].trim()}
+                </button>
+              ))}
+            </div>
+            {(() => {
+              const g = FOODS[exchGroup];
+              return (
+                <>
+                  <div style={{ background: g.bg, borderRadius: 12, padding: "12px 14px", marginBottom: 12, border: `1px solid ${g.border}` }}>
+                    <div style={{ fontSize: 11, color: g.color, fontWeight: 700, textTransform: "uppercase", letterSpacing: 1 }}>{g.label}</div>
+                    <div style={{ fontSize: 12, color: "#374151", marginTop: 2 }}>{g.unit}</div>
+                  </div>
+                  {g.items.map((item, i) => (
+                    <div key={i} style={{ background: "white", borderRadius: 10, padding: "10px 14px", marginBottom: 6, border: `1px solid ${g.border}`, fontSize: 13, color: "#374151" }}>{item}</div>
+                  ))}
+                  <div style={{ background: "#f9fafb", borderRadius: 10, padding: "10px 14px", marginTop: 6, fontSize: 12, color: "#6b7280", border: "1px dashed #e5e7eb" }}>↔️ Swap any item in this group for another — same unit counts.</div>
+                </>
+              );
+            })()}
+          </>
+        )}
+        {tab === "free" && (
+          <>
+            <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6, marginBottom: 12 }}>These can be used freely — no unit counting needed.</div>
+            <div style={{ background: "#ecfdf5", borderRadius: 12, padding: 14, marginBottom: 14, border: "1px solid #a7f3d0" }}>
+              <div style={{ fontWeight: 700, fontSize: 13, color: "#059669", marginBottom: 10 }}>🥦 Free Vegetables (raw, boiled, steamed — no oil)</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {FREE_VEG.map(v => <span key={v} style={{ background: "white", border: "1px solid #a7f3d0", borderRadius: 99, padding: "4px 10px", fontSize: 12, color: "#065f46" }}>{v}</span>)}
+              </div>
+              <div style={{ fontSize: 11, color: "#059669", marginTop: 10 }}>⚠️ Starchy veg (corn, peas, pumpkin, sweet potato) count as grain units.</div>
+            </div>
+            <div style={{ background: "#f9fafb", borderRadius: 12, padding: 14, border: "1px solid #e5e7eb" }}>
+              <div style={{ fontWeight: 700, fontSize: 13, color: "#374151", marginBottom: 10 }}>🆓 Other Free Foods</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {FREE_FOODS.map(f => <span key={f} style={{ background: "white", border: "1px solid #e5e7eb", borderRadius: 99, padding: "4px 10px", fontSize: 12, color: "#374151" }}>{f}</span>)}
+              </div>
+            </div>
+          </>
+        )}
+        {tab === "history" && (
+          history.length === 0 ? <EmptyState emoji="🍽️" text="No days logged yet. Start tracking today!" /> :
+            history.map((d, i) => (
+              <div key={i} style={{ background: "white", borderRadius: 12, padding: 14, marginBottom: 10, border: "1px solid #e5e7eb" }}>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>{dateDisplay(d.date)}</div>
+                <div style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>🍽 {d.meals}/{d.totalMeals} meals · 💧 {d.water} glasses</div>
+                {d.nausea && <div style={{ fontSize: 12, color: "#d97706", marginTop: 4 }}>Nausea: {d.nausea}</div>}
+                {d.hunger && <div style={{ fontSize: 12, color: "#d97706" }}>Hunger: {d.hunger}</div>}
+                {d.notes && <div style={{ fontSize: 12, color: "#374151", marginTop: 6, fontStyle: "italic" }}>"{d.notes}"</div>}
+              </div>
+            ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// HOME / PICK-YOUR-WORKOUT SCREEN
+// ═════════════════════════════════════════════════════════════
+const TIPS = [
+  "💧 Drink water steadily — dehydration is more common on Spartina.",
+  "💪 Strength training is especially powerful for insulin resistance — don't skip it.",
+  "🤲 Stop any exercise immediately if your wrist/forearm hurts, not just feels worked.",
+  "🍽️ On Spartina, protein + fluids are the priority above all else.",
+  "🏊 Keep breaststroke gentle — it can load wrists and knees.",
+  "😴 Rest days are part of the plan, not a deviation from it.",
+];
+
+function HomeScreen({ data, update, onNavigate, saveStatus }) {
+  const [tipIdx] = useState(() => Math.floor(Math.random() * TIPS.length));
+  const todayKey = dateKey();
+  const isFreshDay = data.todayChoice.date !== todayKey;
+  const chosen = isFreshDay ? [] : data.todayChoice.activities;
+
+  const toggleActivity = (act) => {
+    update(d => {
+      const base = d.todayChoice.date === todayKey ? d.todayChoice.activities : [];
+      const next = base.includes(act) ? base.filter(a => a !== act) : [...base, act];
+      return { ...d, todayChoice: { date: todayKey, activities: next } };
+    });
+  };
+
+  // quick stats: how many sessions logged this week, per activity
+  const last7 = (history) => {
+    const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 7);
+    return history.filter(h => new Date(h.date) >= cutoff).length;
+  };
+  const weekCounts = {
+    strength: last7(data.strength.history),
+    treadmill: last7(data.treadmill.history),
+    swim: last7(data.swim.history),
+    meal: last7(data.meal.history),
+  };
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #334155 100%)", padding: "28px 20px 22px", color: "white" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+          <div>
+            <div style={{ fontSize: 12, letterSpacing: 2, opacity: 0.6, textTransform: "uppercase" }}>Your Plan</div>
+            <div style={{ fontSize: 26, fontWeight: 900, marginTop: 4, lineHeight: 1.2 }}>Health Tracker</div>
+            <div style={{ fontSize: 13, opacity: 0.7, marginTop: 4 }}>{todayStr()}</div>
+          </div>
+          <div style={{ fontSize: 10, color: saveStatus === "error" ? "#fca5a5" : "#86efac", opacity: 0.85, textAlign: "right", marginTop: 4 }}>
+            {saveStatus === "saving" ? "Saving…" : saveStatus === "error" ? "⚠ Save failed" : "✓ Autosaved"}
+          </div>
+        </div>
+
+        <div style={{ background: "rgba(255,255,255,0.07)", borderRadius: 14, padding: "16px 16px", marginTop: 18 }}>
+          <div style={{ fontSize: 11, opacity: 0.6, textTransform: "uppercase", letterSpacing: 1.5, marginBottom: 4 }}>What are you doing today?</div>
+          <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 12, lineHeight: 1.5 }}>Pick one or more — tap again to open and log it.</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {["strength", "treadmill", "swim", "meal"].map(act => {
+              const meta = ACTIVITY_META[act];
+              const isChosen = chosen.includes(act);
+              return (
+                <button key={act} onClick={() => toggleActivity(act)} style={{
+                  display: "flex", alignItems: "center", gap: 8,
+                  background: isChosen ? meta.color : "rgba(255,255,255,0.1)",
+                  border: isChosen ? `1.5px solid ${meta.color}` : "1.5px solid rgba(255,255,255,0.15)",
+                  borderRadius: 10, padding: "9px 14px", color: "white", cursor: "pointer", fontWeight: 600, fontSize: 13,
+                  transition: "background 0.15s",
+                }}>
+                  <span>{meta.icon}</span>
+                  <span>{meta.label}</span>
+                  {isChosen && <span style={{ fontSize: 13 }}>✓</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {chosen.length > 0 && (
+          <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {chosen.map(act => {
+              const meta = ACTIVITY_META[act];
+              return (
+                <button key={act} onClick={() => onNavigate(act)} style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, background: "white", border: "none", borderRadius: 10, padding: "10px 14px", color: meta.color, cursor: "pointer", fontWeight: 700, fontSize: 13 }}>
+                  {meta.icon} Open {meta.label} →
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div style={{ padding: "16px 16px 0" }}>
+        <div style={{ background: "#fffbeb", borderRadius: 14, padding: "12px 16px", marginBottom: 18, border: "1px solid #fde68a", fontSize: 13, color: "#78350f", lineHeight: 1.6 }}>
+          {TIPS[tipIdx]}
+        </div>
+
+        <div style={{ fontSize: 13, fontWeight: 700, color: "#374151", marginBottom: 10 }}>This Week</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 20 }}>
+          {["strength", "treadmill", "swim", "meal"].map(act => {
+            const meta = ACTIVITY_META[act];
+            return (
+              <button key={act} onClick={() => onNavigate(act)} style={{ background: "white", border: "1.5px solid #e5e7eb", borderRadius: 14, padding: "16px", textAlign: "left", cursor: "pointer", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 28 }}>{meta.icon}</div>
+                <div style={{ fontWeight: 800, fontSize: 20, color: meta.color }}>{weekCounts[act]}</div>
+                <div style={{ fontSize: 12, color: "#6b7280", lineHeight: 1.4 }}>{meta.label} sessions (7 days)</div>
+                <div style={{ fontSize: 11, color: meta.color, fontWeight: 600 }}>Open →</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// DATA SETTINGS SCREEN (export / import / reset)
+// ═════════════════════════════════════════════════════════════
+function DataScreen({ data, update, onBack }) {
+  const fileInputRef = useRef(null);
+  const [msg, setMsg] = useState(null);
+
+  const handleExport = () => {
+    const json = JSON.stringify(data, null, 2);
+    downloadFile(`health-tracker-backup-${dateKey()}.json`, json);
+    setMsg({ type: "ok", text: "Backup downloaded." });
+  };
+
+  const handleImportFile = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const imported = JSON.parse(ev.target.result);
+        // Basic shape validation
+        if (typeof imported !== "object" || imported === null) throw new Error("Invalid file");
+        const merged = {
+          ...JSON.parse(JSON.stringify(DEFAULT_DATA)),
+          ...imported,
+          draft: { ...JSON.parse(JSON.stringify(DEFAULT_DATA.draft)), ...(imported.draft || {}) },
+        };
+        update(() => merged);
+        setMsg({ type: "ok", text: "Data imported successfully and saved." });
+      } catch (err) {
+        console.error(err);
+        setMsg({ type: "error", text: "Could not read that file — make sure it's a valid backup JSON." });
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
+
+  const handleReset = () => {
+    if (window.confirm("This will permanently erase all logged history and today's selection. Are you sure?")) {
+      update(() => JSON.parse(JSON.stringify(DEFAULT_DATA)));
+      setMsg({ type: "ok", text: "All data cleared." });
+    }
+  };
+
+  const totalSessions = data.strength.history.length + data.treadmill.history.length + data.swim.history.length + data.meal.history.length;
+
+  return (
+    <div>
+      <div style={{ background: "linear-gradient(135deg, #1f2937 0%, #374151 100%)", padding: "22px 20px 18px", color: "white" }}>
+        <BackBar color="#374151" onBack={onBack} />
+        <div style={{ fontSize: 11, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase" }}>Settings</div>
+        <div style={{ fontSize: 21, fontWeight: 800, marginTop: 2 }}>⚙️ Your Data</div>
+        <div style={{ fontSize: 13, opacity: 0.8, marginTop: 6 }}>{totalSessions} sessions logged in total · stored only on this device</div>
+      </div>
+      <div style={{ padding: 16 }}>
+        {msg && (
+          <div style={{ background: msg.type === "ok" ? "#ecfdf5" : "#fef2f2", color: msg.type === "ok" ? "#059669" : "#dc2626", border: `1px solid ${msg.type === "ok" ? "#a7f3d0" : "#fecaca"}`, borderRadius: 10, padding: "10px 14px", marginBottom: 16, fontSize: 13 }}>
+            {msg.text}
+          </div>
+        )}
+
+        <div style={{ background: "white", border: "1px solid #e5e7eb", borderRadius: 14, padding: 16, marginBottom: 14 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>💾 Autosave</div>
+          <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6 }}>Every change you make is saved automatically to this browser's storage. No need to press save except to log a finished session into history.</div>
+        </div>
+
+        <div style={{ background: "white", border: "1px solid #e5e7eb", borderRadius: 14, padding: 16, marginBottom: 14 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>⬇️ Export backup</div>
+          <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6, marginBottom: 12 }}>Download all your logged history and current progress as a JSON file — useful before clearing browser data or to move to another device.</div>
+          <button onClick={handleExport} style={{ width: "100%", background: "#374151", color: "white", border: "none", borderRadius: 10, padding: "12px", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>Download Backup File</button>
+        </div>
+
+        <div style={{ background: "white", border: "1px solid #e5e7eb", borderRadius: 14, padding: 16, marginBottom: 14 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>⬆️ Import backup</div>
+          <div style={{ fontSize: 13, color: "#6b7280", lineHeight: 1.6, marginBottom: 12 }}>Restore from a previously exported file. This replaces all current data in the app.</div>
+          <input ref={fileInputRef} type="file" accept="application/json" onChange={handleImportFile} style={{ display: "none" }} />
+          <button onClick={() => fileInputRef.current.click()} style={{ width: "100%", background: "#eff6ff", color: "#2563eb", border: "1.5px solid #bfdbfe", borderRadius: 10, padding: "12px", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>Choose File to Import</button>
+        </div>
+
+        <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 14, padding: 16 }}>
+          <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4, color: "#dc2626" }}>🗑️ Reset everything</div>
+          <div style={{ fontSize: 13, color: "#7f1d1d", lineHeight: 1.6, marginBottom: 12 }}>Permanently erase all logged sessions and today's selection. Cannot be undone — export a backup first if unsure.</div>
+          <button onClick={handleReset} style={{ width: "100%", background: "#dc2626", color: "white", border: "none", borderRadius: 10, padding: "12px", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>Erase All Data</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════
+// ROOT APP
+// ═════════════════════════════════════════════════════════════
+function App() {
+  const [data, update, saveStatus] = useStore();
+  const [screen, setScreen] = useState("home");
+
+  return (
+    <div style={{ fontFamily: "'Inter', 'Segoe UI', system-ui, sans-serif", maxWidth: 480, margin: "0 auto", background: "#f8fafc", minHeight: "100vh", position: "relative" }}>
+      <div style={{ paddingBottom: 24 }}>
+        {screen === "home" && <HomeScreen data={data} update={update} onNavigate={setScreen} saveStatus={saveStatus} />}
+        {screen === "strength" && <StrengthScreen data={data} update={update} onBack={() => setScreen("home")} />}
+        {screen === "treadmill" && <TreadmillScreen data={data} update={update} onBack={() => setScreen("home")} />}
+        {screen === "swim" && <SwimScreen data={data} update={update} onBack={() => setScreen("home")} />}
+        {screen === "meal" && <MealScreen data={data} update={update} onBack={() => setScreen("home")} />}
+        {screen === "settings" && <DataScreen data={data} update={update} onBack={() => setScreen("home")} />}
+      </div>
+
+      {screen === "home" && (
+        <button onClick={() => setScreen("settings")} style={{ position: "fixed", bottom: 18, right: "calc(50% - 240px + 18px)", background: "#1f2937", color: "white", border: "none", borderRadius: "50%", width: 48, height: 48, fontSize: 20, cursor: "pointer", boxShadow: "0 4px 14px rgba(0,0,0,0.25)", zIndex: 50 }}>
+          ⚙️
+        </button>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
